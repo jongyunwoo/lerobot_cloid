@@ -168,6 +168,14 @@ class TrainPipelineConfig(HubMixin):
     # Number of workers for the dataloader.
     num_workers: int = 4
     batch_size: int = 8
+
+    ######추가###############
+    #CLOID GRASP SAMPLING
+    cloid_grasp_sampling: bool = False
+    grasp_sampling_ratio: float = 0.20
+    ####################################
+
+    
     prefetch_factor: int = 4
     persistent_workers: bool = True
     # DataLoader worker start method. "spawn" is safer than "fork" with

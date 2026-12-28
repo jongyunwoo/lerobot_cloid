@@ -104,7 +104,7 @@ if TYPE_CHECKING or _accelerate_available:
     from accelerate.utils import send_to_device
 
 from .lerobot_eval import eval_policy_all
-
+from . import cloid_grasp_sampling
 
 @contextmanager
 def _make_eval_envs(env_cfg: EnvConfig, eval_cfg: EvalConfig) -> Iterator[dict[str, dict[int, Any]]]:
@@ -154,19 +154,44 @@ def _make_image_augmentation(
     )
 
 
+# def _preprocess_dataset_batch(
+#     batch: dict[str, Any],
+#     camera_keys: list[str],
+#     rename_map: dict[str, str],
+#     preprocessor: Any,
+# ) -> Any:
+#     """Prepare a raw dataset batch identically for training and held-out evaluation."""
+#     for cam_key in camera_keys:
+#         if cam_key in batch and batch[cam_key].dtype == torch.uint8:
+#             batch[cam_key] = batch[cam_key].to(dtype=torch.float32) / 255.0
+#     batch = rename_batch_keys(batch, rename_map)
+#     return preprocessor(batch)
+
+##############추가##################
+#CLOID GRASP SAMPLING
 def _preprocess_dataset_batch(
     batch: dict[str, Any],
     camera_keys: list[str],
     rename_map: dict[str, str],
     preprocessor: Any,
+    *,
+    use_cloid_grasp_sampling: bool = False,
 ) -> Any:
-    """Prepare a raw dataset batch identically for training and held-out evaluation."""
+
+    # CLOID GRASP SAMPLING
+    if use_cloid_grasp_sampling:
+        batch = cloid_grasp_sampling.project_batch(batch)
+
     for cam_key in camera_keys:
         if cam_key in batch and batch[cam_key].dtype == torch.uint8:
-            batch[cam_key] = batch[cam_key].to(dtype=torch.float32) / 255.0
-    batch = rename_batch_keys(batch, rename_map)
-    return preprocessor(batch)
+            batch[cam_key] = (
+                batch[cam_key].to(dtype=torch.float32) / 255.0
+            )
 
+    batch = rename_batch_keys(batch, rename_map)
+
+    return preprocessor(batch)
+#########################################3
 
 def update_policy(
     train_metrics: MetricsTracker,
@@ -353,16 +378,54 @@ def make_dataloaders(
         # BatchSamplerShard without needing a `generator` attribute to synchronize an RNG, and
         # resume is sample-exact.
         shuffle = False
-        sampler = EpisodeAwareSampler(
+
+        #################추가###################
+        if cfg.cloid_grasp_sampling:
+            sampler_cls = cloid_grasp_sampling.FirstLeftSampler
+        else:
+            sampler_cls = EpisodeAwareSampler
+
+
+        sampler = sampler_cls(
             dataset.meta.episodes["dataset_from_index"],
             dataset.meta.episodes["dataset_to_index"],
             episode_indices_to_use=dataset.episodes,
-            drop_n_first_frames=getattr(active_cfg, "drop_n_first_frames", 0),
-            drop_n_last_frames=getattr(active_cfg, "drop_n_last_frames", 0),
+            drop_n_first_frames=getattr(
+                active_cfg, "drop_n_first_frames", 0
+            ),
+            drop_n_last_frames=getattr(
+                active_cfg, "drop_n_last_frames", 0
+            ),
             shuffle=True,
             seed=cfg.seed if cfg.seed is not None else 0,
             absolute_to_relative_idx=dataset.absolute_to_relative_idx,
         )
+
+
+        # CLOID E4 sampling
+        if isinstance(sampler, cloid_grasp_sampling.FirstLeftSampler):
+
+            if not isinstance(dataset, LeRobotDataset):
+                raise TypeError("E4 requires LeRobotDataset")
+
+            sampler.configure(
+                dataset,
+                cfg.grasp_sampling_ratio,
+            )
+        ####################추가#########################                
+        
+        # sampler = EpisodeAwareSampler(
+        #     dataset.meta.episodes["dataset_from_index"],
+        #     dataset.meta.episodes["dataset_to_index"],
+        #     episode_indices_to_use=dataset.episodes,
+        #     drop_n_first_frames=getattr(active_cfg, "drop_n_first_frames", 0),
+        #     drop_n_last_frames=getattr(active_cfg, "drop_n_last_frames", 0),
+        #     shuffle=True,
+        #     seed=cfg.seed if cfg.seed is not None else 0,
+        #     absolute_to_relative_idx=dataset.absolute_to_relative_idx,
+        # )
+
+
         if cfg.resume and step > 0:
             if cfg.checkpoint_path is None:
                 raise ValueError(
@@ -579,7 +642,37 @@ def train(cfg: TrainPipelineConfig) -> None:
     accelerator.wait_for_everyone()
     if not is_main_process():
         dataset, eval_dataset = make_train_eval_datasets(cfg)
+    
+    #############추가##############
+    # CLOID E4 metadata
+    policy_meta = dataset.meta
 
+    if cfg.cloid_grasp_sampling:
+
+        if cfg.policy is None or cfg.policy.type != "pi05":
+            raise ValueError("E4 requires PI05")
+
+        if cfg.dataset.streaming:
+            raise ValueError("E4 requires non-streaming dataset")
+
+        if getattr(cfg.policy, "use_relative_actions", False):
+            raise ValueError(
+                "E4 requires absolute joint position actions"
+            )
+
+        policy_meta = cloid_grasp_sampling.policy_metadata(
+            dataset.meta
+        )
+
+        # 변경한 metadata를 이용해 feature 재설정
+        cfg.policy.input_features = None
+        cfg.policy.output_features = None
+
+        logging.info(
+            "CLOID E4 | State=30 | Action=16"
+        )
+
+        #################추가###############
     # --- policy (weight source decided by the resume rule) -------------------------------------
     # On resume, cfg was parsed FROM the checkpoint's train_config.json, so cfg.checkpoint_format
     # IS the recorded value: DCP-bearing formats skip the safetensors load here and stream the
@@ -616,7 +709,8 @@ def train(cfg: TrainPipelineConfig) -> None:
             logging.info("Creating policy")
         policy = make_policy(
             cfg=active_cfg,
-            ds_meta=dataset.meta,
+            ds_meta=policy_meta, #추가
+            #ds_meta=dataset.meta,
             rename_map=cfg.rename_map,
             defer_weight_load=defer_weight_load,
             pretrained_path=resume_pretrained_dir,
@@ -640,6 +734,12 @@ def train(cfg: TrainPipelineConfig) -> None:
 
     # --- processors (overrides built once, as one typed mapping) -------------------------------
     processor_pretrained_path = resume_pretrained_dir or active_cfg.pretrained_path
+    
+    #############추가###################
+    if cfg.cloid_grasp_sampling and not cfg.resume:
+        processor_pretrained_path = None
+    #############추가###################   
+
     if not cfg.resume and getattr(active_cfg, "recipe", None) is not None:
         if processor_pretrained_path is not None and is_main_process():
             logging.warning(
@@ -651,7 +751,8 @@ def train(cfg: TrainPipelineConfig) -> None:
         processor_pretrained_path = None
 
     processor_kwargs = ProcessorConfigKwargs()
-    processor_dataset_stats = rename_stats(dataset.meta.stats, cfg.rename_map)
+    # processor_dataset_stats = rename_stats(dataset.meta.stats, cfg.rename_map)
+    processor_dataset_stats = rename_stats(policy_meta.stats, cfg.rename_map) #추가
     if (processor_pretrained_path and not cfg.resume) or not processor_pretrained_path:
         processor_kwargs["dataset_stats"] = processor_dataset_stats
     if cfg.is_reward_model_training:
@@ -851,7 +952,8 @@ def train(cfg: TrainPipelineConfig) -> None:
         train_tracker.dataloading_s = preprocessing_start - step_start
         if image_augmentation is not None:
             batch = image_augmentation.observation(batch)
-        batch = _preprocess_dataset_batch(batch, dataset.meta.camera_keys, cfg.rename_map, preprocessor)
+        # batch = _preprocess_dataset_batch(batch, dataset.meta.camera_keys, cfg.rename_map, preprocessor)
+        batch = _preprocess_dataset_batch(batch, dataset.meta.camera_keys, cfg.rename_map, preprocessor, use_cloid_grasp_sampling=cfg.cloid_grasp_sampling) #추가
         train_tracker.preprocessing_s = time.perf_counter() - preprocessing_start
 
         train_tracker, _ = update_policy(
@@ -906,9 +1008,12 @@ def train(cfg: TrainPipelineConfig) -> None:
             n_eval_batches = 0
             with torch.no_grad(), accelerator.autocast():
                 for eval_batch in eval_dataloader:
+                    # eval_batch = _preprocess_dataset_batch(
+                    #     eval_batch, dataset.meta.camera_keys, cfg.rename_map, preprocessor
+                    # )
                     eval_batch = _preprocess_dataset_batch(
-                        eval_batch, dataset.meta.camera_keys, cfg.rename_map, preprocessor
-                    )
+                        eval_batch, dataset.meta.camera_keys, cfg.rename_map, preprocessor, use_cloid_grasp_sampling=cfg.cloid_grasp_sampling
+                    ) #추가
                     loss, _ = policy(eval_batch)  # __call__, so FSDP2 forward hooks run
                     eval_loss_sum += loss.item()
                     n_eval_batches += 1
@@ -1022,16 +1127,24 @@ def train(cfg: TrainPipelineConfig) -> None:
     if getattr(active_cfg, "push_to_hub", False):
         unwrapped = accelerator.unwrap_model(policy)
         model_to_publish = unwrapped.get_base_model() if peft_model is not None else unwrapped
+        # publish_trained_model(
+        #     cfg,
+        #     model_to_publish,
+        #     preprocessor,
+        #     postprocessor,
+        #     dataset.meta,
+        #     peft_model=unwrapped if peft_model is not None else None,
+        #     ema=ema,
+        # )
         publish_trained_model(
             cfg,
             model_to_publish,
             preprocessor,
             postprocessor,
-            dataset.meta,
+            policy_meta,
             peft_model=unwrapped if peft_model is not None else None,
             ema=ema,
         )
-
     if trackio_logger:
         trackio_logger.finish()
 
